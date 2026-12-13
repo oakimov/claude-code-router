@@ -159,7 +159,7 @@ PAT auth does not require the browser flow, but it still uses the same provider 
 - The provider still uses the `codex` transformer in both modes
 - `ccr model get codex` works with either auth mode
 - Model discovery sends the current Codex CLI `client_version` because the ChatGPT backend can gate newly released Codex model slugs by client version. CCR defaults to the latest stable version known at release time; override it with `codex_client_version` on the provider or `CCR_CODEX_CLIENT_VERSION` when testing a newer Codex CLI rollout. Runtime Codex requests are handled by the core Codex transformer, which presents the Codex CLI request version and identity headers without depending on CCR's CLI package.
-- The Codex CLI version CCR identifies as (currently `0.159.1`) is set by the `CODEX_CLI_VERSION` environment variable on the CCR server. It sets the runtime `User-Agent` and `client_version` and the model-discovery default. Keep it current with the latest stable `@openai/codex` release so newly gated slugs (such as `gpt-6.1-sol`) appear in discovery, and at or above upstream's per-model minimum (`gpt-6.1-sol` / Astra ≥ `0.153.0`, GPT-6 Sol/Luna ≥ `0.155.0`).
+- CCR defaults to Codex CLI `0.177.4` for `User-Agent`, `client_version` and model discovery. The server environment variable `CODEX_CLI_VERSION` overrides this value. GPT-6.3 Astra requires at least `0.177.0` in the bundled catalog.
 
 ## Transformer Behavior
 
@@ -310,7 +310,8 @@ your account can use with `ccr model get codex`.
 
 | Model | Reasoning levels | Responses Lite |
 |-------|------------------|----------------|
-| `gpt-6.1-sol`, `gpt-6-astra` | `low`–`max` (`ultra` → `xhigh`) | yes |
+| `gpt-6.3-astra` | `low`–`max` (`ultra` → `xhigh`, `persistent` → `disabled`) | yes |
+| `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra` | `low`–`max` (`ultra` → `xhigh`) | yes |
 | `gpt-6-sol`, `gpt-5.6-sol`, `gpt-5.6-terra` | `low`–`max` (`ultra` → `max`) | yes |
 | `gpt-6-luna`, `gpt-5.6-luna`, `codex-auto-review` | `low`–`max` | yes |
 | `gpt-5.5` | `low`–`xhigh` | no |

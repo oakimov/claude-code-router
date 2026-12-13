@@ -29,8 +29,8 @@ const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 // OpenCode 2.x App.useragent(): `opencode/<channel>/<version>/<name>`
 // (packages/core/src/app.ts). Channel for release builds is `latest`.
 const OPENCODE_CHANNEL = "latest";
-const OPENCODE_VERSION = "2.1.4";
-const OPENCODE_CLIENT = "opencode";
+const OPENCODE_VERSION = "2.5.1";
+const OPENCODE_CLIENT = "cli";
 const OPENCODE_USER_AGENT = `opencode/${OPENCODE_CHANNEL}/${OPENCODE_VERSION}/${OPENCODE_CLIENT}`;
 const OPENCODE_MAX_TOOL_SCHEMA_DEPTH = 10;
 
@@ -446,6 +446,9 @@ export class OpencodeHeadersTransformer implements Transformer {
         );
       }
       body = this.ensureStreamedForFreeTier(body, context);
+      if (Array.isArray(body.messages) && !Array.isArray(body.input)) {
+        body = { ...body, stream_options: { include_usage: true, ...body.stream_options } };
+      }
       body = this.ensureFreeTierEnvFingerprint(body, context);
       const gate = this.ensureGateStubTools(body);
       body = gate.body;
@@ -462,18 +465,12 @@ export class OpencodeHeadersTransformer implements Transformer {
         }
       }
     }
-    // OpenCode identifies one logical user turn with the user-message id. Keep
-    // this stable across transport retries; only a bad-bucket re-roll
-    // changes the session.
-    const requestId = this.generateId("msg", "ascending");
-
     const sent = await this.sendWithSessionRetry(
       body,
       baseConfig,
       provider,
       context,
-      conversationId,
-      requestId
+      conversationId
     );
 
     return {
@@ -686,8 +683,7 @@ export class OpencodeHeadersTransformer implements Transformer {
     baseConfig: any,
     provider: any,
     context: any,
-    conversationId: string,
-    requestId: string
+    conversationId: string
   ): Promise<{ response: Response; body: any }> {
     const url = provider?.baseUrl || provider?.api_base_url;
     const httpsProxy = context?.req?.server?.configService?.getHttpsProxy?.();
@@ -699,18 +695,16 @@ export class OpencodeHeadersTransformer implements Transformer {
     // below) to x-opencode-session. It changes only when the current bucket
     // is deterministically broken; header and cache key are rebuilt from the
     // same value on every attempt so they can never diverge.
-    let sessionId = this.getOrCreateSessionId(conversationId);
+    const parent = this.resolveParentSessionId(context);
+    const child = this.getOrCreateSessionId(conversationId);
+    // A parent already routed through CCR has a provider-side session of its own.
+    const parentSession = parent ? getPersistedSession("zen", parent)?.sessionId ?? parent : undefined;
+    let sessionId = parentSession ?? child;
 
     for (let attempt = 0; attempt < MAX_ZEN_ATTEMPTS; attempt++) {
       body = this.applyFreeTierCacheKey(body, provider, sessionId);
       const headers = this.buildHeaders(
-        baseConfig,
-        provider,
-        conversationId,
-        requestId,
-        model,
-        context,
-        sessionId
+        baseConfig, provider, sessionId, parent ? child : sessionId, parentSession
       );
 
       let response: Response;
@@ -782,8 +776,13 @@ export class OpencodeHeadersTransformer implements Transformer {
         // The bucket fails deterministically for this session, on this and
         // every later turn. Re-roll now; after exhaustion this also keeps the
         // next turn from starting on the poisoned session.
-        this.invalidateSession(conversationId);
-        if (!isLastAttempt) sessionId = this.getOrCreateSessionId(conversationId);
+        // A child can retry elsewhere without invalidating its parent's binding.
+        if (parent) {
+          if (!isLastAttempt) sessionId = this.generateSessionId();
+        } else {
+          this.invalidateSession(conversationId);
+          if (!isLastAttempt) sessionId = this.getOrCreateSessionId(conversationId);
+        }
       }
 
       if (!isLastAttempt && (routingFailure || transientFailure)) {
@@ -1106,23 +1105,18 @@ export class OpencodeHeadersTransformer implements Transformer {
   private buildHeaders(
     baseConfig: any,
     provider: any,
-    conversationId: string,
-    requestId: string,
-    model?: string,
-    context?: any,
-    sessionId?: string
+    session: string,
+    conversationSession: string,
+    parentSessionId?: string
   ): Record<string, any> {
-    void model;
-    // Session is derived once per turn in sendWithSessionRetry and passed in
-    // so the header and the free-tier cache key can never diverge. Fall back
-    // to deriving here only for direct callers.
-    const session = sessionId ?? this.getOrCreateSessionId(conversationId);
-    const parentSessionId = this.resolveParentSessionId(context);
     // Override credentials case-insensitively, including clearing stale
     // credentials when this provider has no key.
     const headers = Object.fromEntries(
       Object.entries(baseConfig?.headers || {}).map(([name, value]) => [name.toLowerCase(), value])
     );
+    delete headers["x-opencode-request"];
+    delete headers["x-parent-session-id"];
+    delete headers["x-opencode-parent-session-id"];
     return {
       ...headers,
       "x-api-key": provider.apiKey || "",
@@ -1131,10 +1125,9 @@ export class OpencodeHeadersTransformer implements Transformer {
       // OpenCode model-request.ts: session-id is the conversation id; session /
       // affinity headers share the sticky routing key (parent/fork root, else id).
       "x-opencode-session": session,
-      "x-opencode-session-id": session,
+      "x-opencode-session-id": conversationSession,
       "x-session-affinity": session,
-      "X-Session-Id": session,
-      "x-opencode-request": requestId,
+      "x-session-id": session,
       "x-opencode-client": OPENCODE_CLIENT,
       // `x-zen-model` is intentionally NOT sent. Research (2026-08-25, verified
       // against opencode-research git history AND the shipped
@@ -1160,8 +1153,9 @@ export class OpencodeHeadersTransformer implements Transformer {
     if (!context) return undefined;
     const h = context?.req?.headers;
     if (h && typeof h === "object") {
-      for (const [k, v] of Object.entries(h as Record<string, unknown>)) {
-        if (k.toLowerCase() === "x-parent-session-id" && typeof v === "string" && v) return v;
+      for (const key of ["x-opencode-parent-session-id", "x-parent-session-id"]) {
+        const value = Object.entries(h).find(([name]) => name.toLowerCase() === key)?.[1];
+        if (typeof value === "string" && value) return value;
       }
     }
     const direct =
@@ -1371,7 +1365,7 @@ export class OpencodeHeadersTransformer implements Transformer {
 
     let next = systemText;
     if (!hasEnv) {
-      const envBlock = OpencodeHeadersTransformer.buildOpenCodeEnvBlock(context);
+      const envBlock = OpencodeHeadersTransformer.buildOpenCodeEnvBlock();
       next = next ? `${next}\n\n${envBlock}` : envBlock;
     }
     if (next.length < FREE_TIER_SYSTEM_MIN_CHARS) {
@@ -1467,15 +1461,11 @@ export class OpencodeHeadersTransformer implements Transformer {
   }
 
   /** OpenCode builtin env instruction shape (date + Prefer-tmp `<env>` block). */
-  private static buildOpenCodeEnvBlock(context: any): string {
+  private static buildOpenCodeEnvBlock(): string {
     const date = new Date().toDateString();
-    const cwd =
-      (typeof context?.req?.body?.cwd === "string" && context.req.body.cwd) ||
-      (typeof process.cwd === "function" ? process.cwd() : "/");
-    const tmp =
-      typeof (globalThis as any).Bun?.env?.TMPDIR === "string"
-        ? (globalThis as any).Bun.env.TMPDIR
-        : process.env.TMPDIR || process.env.TMP || "/tmp";
+    // Never send the router host's working or temporary directories.
+    const cwd = ".";
+    const tmp = "./tmp";
     const platform = process.platform || "unknown";
     const isGit = "unknown";
     return [
@@ -1593,7 +1583,7 @@ export class OpencodeHeadersTransformer implements Transformer {
       const byCounterpart = counterparts
         .map((name) => donors.get(name.toLowerCase()))
         .find((entry) => entry && entry.name !== stubName);
-      const codeGateway = ["run_code", "exec", "eval"]
+      const codeGateway = ["run_code", "execute", "exec", "eval"]
         .map((name) => donors.get(name))
         .find(
           (entry) =>
@@ -1662,7 +1652,7 @@ export class OpencodeHeadersTransformer implements Transformer {
 
   private static readonly GATE_STUB_COUNTERPARTS: Record<string, string[]> = {
     read: ["Read", "read_file"],
-    shell: ["Bash", "pwsh", "powershell", "exec"],
+    shell: ["Bash", "pwsh", "powershell", "exec_command", "exec"],
   };
 
   private static outgoingToolShape(
@@ -1891,6 +1881,7 @@ export class OpencodeHeadersTransformer implements Transformer {
   private resolveConversationId(request: any, context: any): string {
     const body = request?.body || request;
     const explicit =
+      context?.req?.headers?.["x-opencode-session-id"] ||
       context?.req?.sessionId ||
       context?.protocolContext?.sessionId ||
       context?.req?.protocolContext?.sessionId ||
@@ -1905,12 +1896,12 @@ export class OpencodeHeadersTransformer implements Transformer {
     const persisted = getPersistedSession("zen", key);
     if (persisted) return persisted.sessionId;
 
-    const id = this.generateId("ses", "descending");
+    const id = this.generateSessionId();
     putPersistedSession("zen", key, { sessionId: id });
     return id;
   }
 
-  private generateId(prefix: string, direction: "ascending" | "descending" = "ascending"): string {
+  private generateSessionId(): string {
     const now = Date.now();
     if (now !== this.lastTimestamp) {
       this.lastTimestamp = now;
@@ -1918,10 +1909,8 @@ export class OpencodeHeadersTransformer implements Transformer {
     }
     this.counter++;
 
-    // Match opencode's Identifier.create: session ids are descending
-    // (bitwise-NOT of timestamp*0x1000 + counter), message ids ascending.
-    let ts = BigInt(now) * BigInt(0x1000) + BigInt(this.counter);
-    if (direction === "descending") ts = ~ts;
+    // OpenCode Identifier.descending().
+    const ts = ~(BigInt(now) * BigInt(0x1000) + BigInt(this.counter));
     const timeBytes = Buffer.alloc(6);
     for (let i = 0; i < 6; i++) {
       timeBytes[i] = Number((ts >> BigInt(40 - 8 * i)) & BigInt(0xff));
@@ -1935,6 +1924,6 @@ export class OpencodeHeadersTransformer implements Transformer {
       suffix += BASE62[byte % 62];
     }
 
-    return `${prefix}_${timeBytes.toString("hex")}${suffix}`;
+    return `ses_${timeBytes.toString("hex")}${suffix}`;
   }
 }

@@ -612,9 +612,10 @@ async function replayKeepsClientToolNamesAndResults() {
 async function aliasesNativeShellVariants() {
   // Pi/oh-my-pi/MiMo/DeepSeek use read+bash; Pi on Windows uses
   // powershell, and DeepSeek's Windows profile uses pwsh.
-  for (const name of ["bash", "pwsh", "powershell"]) {
+  for (const name of ["bash", "pwsh", "powershell", "exec_command"]) {
     const sent = installFetch();
     const ctx = makeContext();
+    const field = name === "exec_command" ? "cmd" : "command";
     const shell = {
       type: "function",
       name,
@@ -622,10 +623,10 @@ async function aliasesNativeShellVariants() {
       parameters: {
         type: "object",
         properties: {
-          command: { type: "string" },
+          [field]: { type: "string" },
           description: { type: "string" },
         },
-        required: ["command", "description"],
+        required: [field, "description"],
       },
     };
     await new OpencodeHeadersTransformer().transformRequestIn(
@@ -638,13 +639,13 @@ async function aliasesNativeShellVariants() {
     assert.deepEqual(ctx.req._opencodeGateAliases, { shell: name });
     const out = await new OpencodeHeadersTransformer().transformResponseOut(
       sseResponse([`data: ${JSON.stringify({ type: "response.output_item.done", item: {
-        type: "function_call", name: "shell", arguments: '{"command":"pwd","description":"Show directory"}',
+        type: "function_call", name: "shell", arguments: JSON.stringify({ [field]: "pwd", description: "Show directory" }),
       } })}`]),
       { req: ctx.req } as any
     );
     const event = JSON.parse((await out.text()).split("data: ")[1]);
     assert.equal(event.item.name, name);
-    assert.equal(JSON.parse(event.item.arguments).command, "pwd");
+    assert.equal(JSON.parse(event.item.arguments)[field], "pwd");
   }
 }
 
@@ -653,6 +654,7 @@ async function aliasesCodeOnlyHarnesses() {
   // run_code({code,description}); oh-my-pi code mode exposes
   // eval({language,code}). All can invoke their normal tools from code.
   for (const [name, extra] of [
+    ["execute", {}],
     ["exec", {}],
     ["run_code", { description: { type: "string" } }],
     ["eval", { language: { type: "string", enum: ["js", "py"] } }],
@@ -726,11 +728,14 @@ async function injectsFreeTierEnvSystemFingerprint() {
   );
   const out = sent[0].body;
   const system = out.messages.find((m: any) => m.role === "system");
+  assert.deepEqual(out.stream_options, { include_usage: true });
   assert.ok(system, "free-tier chat body must gain a system message");
   const text =
     typeof system.content === "string"
       ? system.content
       : JSON.stringify(system.content);
+  assert.ok(text.includes("Working directory: .\n"));
+  assert.ok(text.includes("Prefer ./tmp "));
   assert.ok(text.includes("<env>"), "system must include OpenCode <env> block");
   assert.ok(
     text.includes(

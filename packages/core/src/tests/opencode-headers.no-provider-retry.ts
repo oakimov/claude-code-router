@@ -72,13 +72,13 @@ function assertIdentityHeaders(calls: Captured[]) {
     assert.equal(call.headers["x-api-key"], "test-key");
     assert.equal(call.headers.authorization, "Bearer test-key");
     assert.equal(call.headers["x-opencode-project"], "global");
-    assert.equal(call.headers["x-opencode-client"], "opencode");
-    assert.equal(call.headers["user-agent"], "opencode/latest/2.1.4/opencode");
+    assert.equal(call.headers["x-opencode-client"], "cli");
+    assert.equal(call.headers["user-agent"], "opencode/latest/2.5.1/cli");
     assert.match(call.headers["x-opencode-session"], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     assert.equal(call.headers["x-opencode-session-id"], call.headers["x-opencode-session"]);
     assert.equal(call.headers["x-session-affinity"], call.headers["x-opencode-session"]);
     assert.equal(call.headers["x-session-id"], call.headers["x-opencode-session"]);
-    assert.match(call.headers["x-opencode-request"], /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.equal(call.headers["x-opencode-request"], undefined);
     assert.equal(call.headers["x-parent-session-id"], undefined);
   }
 }
@@ -136,10 +136,9 @@ async function recoverRoutingFailures() {
   assert.equal(calls.length, 3);
   assertIdentityHeaders(calls);
   // A bad bucket fails deterministically per session: each routing failure
-  // re-rolls the session; the logical request id stays stable.
+  // re-rolls the session.
   assert.notEqual(calls[0].headers["x-opencode-session"], calls[1].headers["x-opencode-session"]);
   assert.notEqual(calls[1].headers["x-opencode-session"], calls[2].headers["x-opencode-session"]);
-  assert.equal(calls[0].headers["x-opencode-request"], calls[1].headers["x-opencode-request"]);
 }
 
 async function recoverWrappedRoutingFailure() {
@@ -179,7 +178,6 @@ async function retryTransientStatusesWithAffinity() {
     assert.equal(result.config.__providerResponse.status, 200);
     assert.equal(calls.length, 2);
     assert.equal(calls[0].headers["x-opencode-session"], calls[1].headers["x-opencode-session"]);
-    assert.equal(calls[0].headers["x-opencode-request"], calls[1].headers["x-opencode-request"]);
   }
 }
 
@@ -346,7 +344,6 @@ async function retriesTransportFailureWithAffinity() {
   assert.equal(result.config.__providerResponse.status, 200);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].headers["x-opencode-session"], calls[1].headers["x-opencode-session"]);
-  assert.equal(calls[0].headers["x-opencode-request"], calls[1].headers["x-opencode-request"]);
 }
 
 async function streamFailuresAreErrors() {
@@ -422,7 +419,7 @@ async function forwardsParentSessionIdWhenPresent() {
     signal: undefined,
     req: {
       sessionId: "conv-1",
-      headers: { "x-parent-session-id": parentId },
+      headers: { "x-opencode-parent-session-id": parentId },
       log: { warn() {}, info() {}, debug() {} },
       server: { configService: { getHttpsProxy: () => undefined } },
     },
@@ -432,6 +429,31 @@ async function forwardsParentSessionIdWhenPresent() {
   assert.equal(result.config.__providerResponse.status, 200);
   assert.equal(calls[0].headers["x-parent-session-id"], parentId);
   assert.equal(calls[0].headers["x-opencode-parent-session-id"], parentId);
+  assert.equal(calls[0].headers["x-opencode-session"], parentId);
+  assert.equal(calls[0].headers["x-session-id"], parentId);
+  assert.equal(calls[0].headers["x-session-affinity"], parentId);
+  assert.notEqual(calls[0].headers["x-opencode-session-id"], parentId);
+}
+
+async function siblingsShareParentAffinityOnly() {
+  const calls = installFetch([okResponse]);
+  const transformer = new OpencodeHeadersTransformer();
+  for (const id of ["root", "first", "second"]) {
+    const { req } = makeContext();
+    const headers = {
+      "x-opencode-session-id": id,
+      "x-session-id": "root",
+      ...(id === "root" ? {} : { "x-opencode-parent-session-id": "root" }),
+    };
+    const result = await transformer.transformRequestIn(
+      { model: "iceman-free", input: [{ role: "user", content: "hi" }] },
+      { ...provider, baseUrl: "https://opencode.ai/zen/v1/responses" },
+      { req: { ...req, headers } }
+    );
+    assert.equal(result.body.prompt_cache_key, calls[0].headers["x-opencode-session"]);
+  }
+  assert.equal(new Set(calls.map(c => c.headers["x-opencode-session-id"])).size, 3);
+  assert.equal(new Set(calls.map(c => c.headers["x-session-affinity"])).size, 1);
 }
 
 async function parentIsPreservedAcrossZenRetries() {
@@ -454,7 +476,6 @@ async function parentIsPreservedAcrossZenRetries() {
   assert.equal(calls.length, 2);
   for (const c of calls) assert.equal(c.headers["x-parent-session-id"], parentId);
   assert.notEqual(calls[0].headers["x-opencode-session"], calls[1].headers["x-opencode-session"]);
-  assert.equal(calls[0].headers["x-opencode-request"], calls[1].headers["x-opencode-request"]);
 }
 
 async function exhaustedRoutingFailureInvalidatesSessionForNextTurn() {
@@ -531,6 +552,7 @@ async function main() {
     await streamCancellationPropagates();
     await zenModelIsNeverSent();
     await forwardsParentSessionIdWhenPresent();
+    await siblingsShareParentAffinityOnly();
     await parentIsPreservedAcrossZenRetries();
     await exhaustedRoutingFailureInvalidatesSessionForNextTurn();
     await exhaustedTransientKeepsSessionForNextTurn();

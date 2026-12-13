@@ -246,7 +246,7 @@ Requires the bridge process via `ccr chrome-bridge`.
 
 ### OpenCode Zen
 
-`opencode-headers` presents requests as the OpenCode CLI (session, request and
+`opencode-headers` presents requests as the OpenCode CLI (session, affinity and
 project headers) and owns the upstream call to Zen. Keep it provider-wide,
 after the protocol owner.
 When a provider API key is configured, CCR sends it in both `x-api-key`
@@ -270,7 +270,8 @@ one (Claude Code metadata, or headers such as `x-session-id`) and by a
 first-message fingerprint otherwise. Zen routes by that session. CCR mirrors
 OpenCode 2.x identity headers (`User-Agent: opencode/<channel>/<version>/<name>`,
 `x-opencode-client`, `x-opencode-session-id`, `x-session-affinity`,
-`X-Session-Id`). Transient failures (408/409/425/429/5xx, network errors)
+`X-Session-Id`). The CLI sends `x-opencode-client: cli`. Child sessions use
+parent affinity and retain their own `x-opencode-session-id`. Transient failures (408/409/425/429/5xx, network errors)
 retry on the same session with `Retry-After` capped at 15 minutes; Zen's
 deterministic bad-bucket errors (`401 No provider available`,
 `400 … Upstream request failed`) re-roll the session. `429 FreeUsageLimitError`
@@ -289,10 +290,10 @@ account quota. The Docker image therefore runs CCR under Bun.
 For those models CCR also:
 
 - always streams upstream. A non-streaming client still receives a JSON
-  response, collected from the stream.
+  response, collected from the stream. Chat requests default to `stream_options.include_usage: true`.
 - adds function tools named exactly `read` and `shell` when the client lacks
   them. Each stub clones a matching client tool's schema (`Read` / `read_file`,
-  `Bash` / `pwsh` / `exec`, or a `run_code`-style tool), and calls to a stub
+  `Bash` / `pwsh` / `exec_command` / `exec`, or a code tool such as `execute`), and calls to a stub
   are renamed back to that client tool in the response. A stub with no
   counterpart tells the model not to call it.
 - injects OpenCode's builtin env system fingerprint (`Today's date:` +
