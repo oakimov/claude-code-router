@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { v5 as uuidv5 } from "uuid";
 import { execFileSync } from "child_process";
 import { arch as osArch, platform as osPlatform, release as osRelease } from "os";
 import { Transformer } from "@/types/transformer";
@@ -124,6 +125,7 @@ function restoreCustomTools(
 
   if (Array.isArray(request.tools)) {
     request.tools = request.tools.map((tool: any) => {
+      if (tool?.type === "custom" || tool?.type === "namespace") return tool;
       const name = tool?.name || tool?.function?.name;
       if (typeof name !== "string" || !customToolNames.has(name)) return tool;
       return {
@@ -201,7 +203,6 @@ const CODEX_PARENT_THREAD_ID_HEADER = "x-codex-parent-thread-id";
 const CODEX_SESSION_ID_KEY = "session_id";
 const CODEX_THREAD_ID_KEY = "thread_id";
 const CODEX_TURN_ID_KEY = "turn_id";
-const CODEX_WINDOW_ID_KEY = "window_id";
 
 function getCodexOsType(): string {
   switch (osPlatform()) {
@@ -247,9 +248,7 @@ function getCodexUserAgent(): string {
   // (`Apple_Terminal/x`, `vscode/x`, …; `unknown` headless). CCR is a
   // server-side proxy with no terminal of its own, so it sends `unknown`
   // rather than misattributing the server host's terminal. Keep
-  // CODEX_CLI_VERSION at the latest stable `@openai/codex` so discovery
-  // returns new slugs (e.g. gpt-6.1-sol); GPT-6 Sol/Luna also need
-  // >= 0.155.0 (minimal_client_version).
+  // CODEX_CLI_VERSION aligned with model discovery.
   return `${CODEX_ORIGINATOR}/${CODEX_CLI_VERSION} (${getCodexOsType()} ${getCodexOsVersion()}; ${getCodexArchitecture()}) unknown`;
 }
 
@@ -277,7 +276,7 @@ function buildCodexClientMetadata(turnMetadata: CodexTurnMetadata): Record<strin
     [CODEX_SESSION_ID_KEY]: turnMetadata.session_id,
     [CODEX_THREAD_ID_KEY]: turnMetadata.thread_id,
     [CODEX_TURN_ID_KEY]: turnMetadata.turn_id,
-    [CODEX_WINDOW_ID_KEY]: turnMetadata.window_id,
+    [CODEX_WINDOW_ID_HEADER]: turnMetadata.window_id,
     [CODEX_TURN_METADATA_HEADER]: JSON.stringify(turnMetadata),
   };
 }
@@ -303,7 +302,6 @@ function buildCodexCompatibilityHeaders(turnMetadata: CodexTurnMetadata): Record
     "x-client-request-id": turnMetadata.thread_id,
     [CODEX_WINDOW_ID_HEADER]: turnMetadata.window_id,
     [CODEX_TURN_METADATA_HEADER]: JSON.stringify(turnMetadata),
-    [CODEX_PARENT_THREAD_ID_HEADER]: turnMetadata.thread_id,
   };
 }
 
@@ -329,10 +327,15 @@ function applyCodexTurnMetadata(
   }
 
   const turnMetadata = buildCodexTurnMetadata(sessionId);
-  request.client_metadata = mergeClientMetadata(
-    request.client_metadata,
-    buildCodexClientMetadata(turnMetadata)
-  );
+  const parent = request.client_metadata?.[CODEX_PARENT_THREAD_ID_HEADER];
+  const metadata = buildCodexClientMetadata(turnMetadata);
+  if (!parent && !request.client_metadata?.root_turn_id) {
+    metadata.root_turn_id = turnMetadata.turn_id;
+  }
+  if (typeof parent === "string" && /^[\w.-]{1,128}$/.test(parent) && parent !== sessionId) {
+    headers[CODEX_PARENT_THREAD_ID_HEADER] = parent;
+  }
+  request.client_metadata = mergeClientMetadata(request.client_metadata, metadata);
   Object.assign(headers, buildCodexCompatibilityHeaders(turnMetadata));
 }
 
@@ -446,14 +449,24 @@ function applyResponsesLite(request: Record<string, any>): void {
     ? responsesLiteTools(request.tools)
     : [];
   delete request.tools;
-  const input = Array.isArray(request.input) ? request.input : [];
+  const input = typeof request.input === "string"
+    ? [{ role: "user", content: request.input }]
+    : Array.isArray(request.input) ? request.input : [];
   for (const item of input) {
     stripInputImageDetail(item?.content);
     stripInputImageDetail(item?.output);
   }
-  request.input = tools.length
-    ? [{ type: "additional_tools", role: "developer", tools }, ...input]
-    : input;
+  if (tools.length) {
+    // Codex thread-context-ids uses the OID namespace, then the thread, then tool bytes.
+    const namespace = uuidv5(request.prompt_cache_key || "", "6ba7b812-9dad-11d1-80b4-00c04fd430c8");
+    input.unshift({
+      type: "additional_tools",
+      id: `at_${uuidv5(JSON.stringify(tools), namespace)}`,
+      role: "developer",
+      tools,
+    });
+  }
+  request.input = input;
   request.parallel_tool_calls = false;
   request.reasoning = { ...request.reasoning, context: "all_turns" };
 }
@@ -485,6 +498,8 @@ function applyCodexWireConstraints(
 
   applyCodexTextVerbosity(request, provider, context);
 
+  const include = Array.isArray(request.include) ? request.include : [];
+  request.include = [...new Set([...include, "reasoning.encrypted_content"])];
   request.store = false;
   request.stream = true;
   request.parallel_tool_calls = provider?.parallelToolCalls === true;
@@ -642,6 +657,9 @@ export class CodexTransformer implements Transformer {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${auth.token}`,
       originator: CODEX_ORIGINATOR,
+      Accept: "text/event-stream",
+      "x-codex-exclude": "tools,usage.attribution",
+      "x-codex-exclude-stream-fields": "delta.sequence_number,reasoning.added.encrypted_content",
       "User-Agent": getCodexUserAgent(),
     };
     if (auth.accountId) headers["ChatGPT-Account-ID"] = auth.accountId;
@@ -951,4 +969,3 @@ export class CodexTransformer implements Transformer {
     return { object: "response", output };
   }
 }
-

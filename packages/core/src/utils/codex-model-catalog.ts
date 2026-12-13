@@ -28,6 +28,8 @@ export interface CodexModelSpec {
   responsesLite: boolean;
   /** `support_verbosity`. */
   verbosity: boolean;
+  /** Codex maps the local persistent mode to the wire effort "disabled". */
+  persistent?: boolean;
 }
 
 const LOW_TO_XHIGH: readonly ThinkLevel[] = ["low", "medium", "high", "xhigh"];
@@ -44,8 +46,12 @@ const lite = (
   verbosity: true,
 });
 
-/** Codex `models-manager/models.json` at codex commit 822e58cc3d. */
+/** Codex `models-manager/models.json` at codex commit 640a5d9e24. */
 const CODEX_MODEL_CATALOG: Readonly<Record<string, CodexModelSpec>> = {
+  "gpt-6.3-astra": { ...lite(LOW_TO_ULTRA, "xhigh"), persistent: true },
+  "gpt-6.2-sol": lite(LOW_TO_ULTRA, "xhigh"),
+  "gpt-6.2-astra": lite(LOW_TO_ULTRA, "xhigh"),
+  "gpt-6.1-terra": lite(LOW_TO_ULTRA, "xhigh"),
   "gpt-6-astra": lite(LOW_TO_ULTRA, "xhigh"),
   "gpt-6.1-sol": lite(LOW_TO_ULTRA, "xhigh"),
   "gpt-6-sol": lite(LOW_TO_ULTRA),
@@ -142,6 +148,10 @@ export function applyCodexReasoningEffort(request: {
 }): void {
   if (!request.reasoning) return;
   const effort = normalizeReasoningEffort(request.reasoning.effort);
+  if ((effort as string | undefined) === "persistent" && codexModelSpec(request.model)?.persistent) {
+    request.reasoning.effort = "disabled";
+    return;
+  }
   const resolved = resolveCodexReasoningEffort(request.model, effort);
   if (!resolved || resolved === effort) return;
   request.reasoning.effort = resolved;

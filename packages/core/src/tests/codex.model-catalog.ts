@@ -41,6 +41,7 @@ async function send(
     context(`catalog-${Math.random()}`, options.config)
   );
   return {
+    url: new URL(result.config.url),
     body: result.body as any,
     headers: (result as any).config.headers as Record<string, string>,
   };
@@ -48,6 +49,10 @@ async function send(
 
 function testCatalogLookup() {
   for (const model of [
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
     "gpt-6.1-sol",
     "codex,gpt-6.1-sol",
     "openai/GPT-6.1-SOL",
@@ -57,7 +62,7 @@ function testCatalogLookup() {
   assert.equal(codexModelSpec("gpt-5.5")?.responsesLite, false);
   assert.equal(codexModelSpec("gpt-5.6-terra")?.responsesLite, true);
   // A GPT-6 minor newer than the table keeps the family shape.
-  assert.equal(codexModelSpec("gpt-6.2-sol")?.responsesLite, true);
+  assert.equal(codexModelSpec("gpt-6.4-sol")?.responsesLite, true);
   assert.equal(resolveCodexReasoningEffort("gpt-6.2-luna", "ultra"), "max");
   assert.equal(codexModelSpec("o9-pro"), undefined);
 }
@@ -108,7 +113,9 @@ async function testResponsesLiteShape() {
 
   assert.equal(headers["x-openai-internal-codex-responses-lite"], "true");
   assert.equal(body.tools, undefined);
+  assert.match(body.input[0].id, /^at_[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
   assert.deepEqual(body.input[0], {
+    id: body.input[0].id,
     type: "additional_tools",
     role: "developer",
     tools: [
@@ -206,6 +213,29 @@ async function main() {
   testCatalogLookup();
   testEffortRanges();
   await testResponsesLiteShape();
+  const request = {
+    model: "gpt-6.3-astra", input: "hello", prompt_cache_key: "thread",
+    reasoning: { effort: "persistent" },
+    tools: [{ type: "function", name: "test", parameters: { type: "object" } }],
+  };
+  const { headers, body, url } = await send(request);
+  const version = process.env.CODEX_CLI_VERSION || "0.177.4";
+  assert.equal(url.searchParams.get("client_version"), version);
+  assert.ok(headers["User-Agent"].startsWith(`codex_cli_rs/${version} `));
+  assert.equal(body.reasoning.effort, "disabled");
+  assert.equal(body.input[1].content, "hello");
+  assert.deepEqual(body.include, ["reasoning.encrypted_content"]);
+  assert.equal(headers.Accept, "text/event-stream");
+  assert.equal(headers["x-codex-exclude"], "tools,usage.attribution");
+  assert.equal(headers["x-codex-exclude-stream-fields"], "delta.sequence_number,reasoning.added.encrypted_content");
+  assert.equal(headers["x-codex-parent-thread-id"], undefined);
+  assert.equal(body.client_metadata["x-codex-window-id"], "thread:0");
+  assert.equal(body.client_metadata.root_turn_id, body.client_metadata.turn_id);
+  assert.equal(body.input[0].id, (await send(request)).body.input[0].id);
+  const child = await send({ ...request, prompt_cache_key: "child", client_metadata: { "x-codex-parent-thread-id": "thread" } });
+  assert.equal(child.headers["x-codex-parent-thread-id"], "thread");
+  assert.notEqual(body.input[0].id, child.body.input[0].id);
+  assert.notEqual(body.input[0].id, (await send({ ...request, tools: [{ type: "web_search" }] })).body.input[0].id);
   await testClassicModelKeepsTools();
   await testLiteWithoutToolsAddsNoItem();
   await testVerbosity();
