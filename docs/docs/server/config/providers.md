@@ -271,7 +271,9 @@ first-message fingerprint otherwise. Zen routes by that session. CCR mirrors
 OpenCode 2.x identity headers (`User-Agent: opencode/<channel>/<version>/<name>`,
 `x-opencode-client`, `x-opencode-session-id`, `x-session-affinity`,
 `X-Session-Id`). The CLI sends `x-opencode-client: cli`. Child sessions use
-parent affinity and retain their own `x-opencode-session-id`. Transient failures (408/409/425/429/5xx, network errors)
+parent affinity and forks use their source's affinity; both retain their own
+`x-opencode-session-id`. A parent id without OpenCode's `ses` prefix is
+forwarded but not used for affinity. Transient failures (408/409/425/429/5xx, network errors)
 retry on the same session with `Retry-After` capped at 15 minutes; Zen's
 deterministic bad-bucket errors (`401 No provider available`,
 `400 … Upstream request failed`) re-roll the session. `429 FreeUsageLimitError`

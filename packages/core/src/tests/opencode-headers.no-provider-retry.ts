@@ -456,6 +456,33 @@ async function siblingsShareParentAffinityOnly() {
   assert.equal(new Set(calls.map(c => c.headers["x-session-affinity"])).size, 1);
 }
 
+async function forkSharesSourceAffinity() {
+  // OpenCode sends a fork's source as x-opencode-session, with no parent header.
+  const calls = installFetch([okResponse]);
+  const transformer = new OpencodeHeadersTransformer();
+  for (const [id, affinity] of [["ses_source", "ses_source"], ["ses_fork", "ses_source"]]) {
+    const { req } = makeContext();
+    const headers = { "x-opencode-session-id": id, "x-opencode-session": affinity };
+    await transformer.transformRequestIn(body, provider, { req: { ...req, headers } });
+  }
+  assert.equal(calls[0].headers["x-opencode-session"], calls[1].headers["x-opencode-session"]);
+  assert.notEqual(calls[0].headers["x-opencode-session-id"], calls[1].headers["x-opencode-session-id"]);
+  assert.equal(calls[1].headers["x-parent-session-id"], undefined);
+}
+
+async function foreignParentKeepsOwnAffinity() {
+  // Not an OpenCode session id: forwarded, never used as the Zen routing key.
+  const calls = installFetch([okResponse]);
+  const { req } = makeContext();
+  const parentId = "7f3c2a9e-1b4d-4c8e-9a2f-0d6b5e4c3a21";
+  await new OpencodeHeadersTransformer().transformRequestIn(body, provider, {
+    req: { ...req, sessionId: "foreign-child", headers: { "x-parent-session-id": parentId } },
+  });
+  assert.equal(calls[0].headers["x-parent-session-id"], parentId);
+  assert.match(calls[0].headers["x-opencode-session"], /^ses_/);
+  assert.equal(calls[0].headers["x-opencode-session-id"], calls[0].headers["x-opencode-session"]);
+}
+
 async function parentIsPreservedAcrossZenRetries() {
   const parentId = "ses_parent_xyz";
   const withParent = {
@@ -553,6 +580,8 @@ async function main() {
     await zenModelIsNeverSent();
     await forwardsParentSessionIdWhenPresent();
     await siblingsShareParentAffinityOnly();
+    await forkSharesSourceAffinity();
+    await foreignParentKeepsOwnAffinity();
     await parentIsPreservedAcrossZenRetries();
     await exhaustedRoutingFailureInvalidatesSessionForNextTurn();
     await exhaustedTransientKeepsSessionForNextTurn();

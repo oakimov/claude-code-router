@@ -695,16 +695,21 @@ export class OpencodeHeadersTransformer implements Transformer {
     // below) to x-opencode-session. It changes only when the current bucket
     // is deterministically broken; header and cache key are rebuilt from the
     // same value on every attempt so they can never diverge.
+    // OpenCode SessionAffinity.get(): a child routes with its parent's
+    // affinity and a fork with its source's, while x-opencode-session-id
+    // stays the requesting session.
     const parent = this.resolveParentSessionId(context);
-    const child = this.getOrCreateSessionId(conversationId);
-    // A parent already routed through CCR has a provider-side session of its own.
-    const parentSession = parent ? getPersistedSession("zen", parent)?.sessionId ?? parent : undefined;
-    let sessionId = parentSession ?? child;
+    const own = this.getOrCreateSessionId(conversationId);
+    const shared = this.sharedAffinitySession(parent ?? this.resolveForkSource(context));
+    const parentHeader = parent
+      ? getPersistedSession("zen", parent)?.sessionId ?? parent
+      : undefined;
+    let sessionId = shared ?? own;
 
     for (let attempt = 0; attempt < MAX_ZEN_ATTEMPTS; attempt++) {
       body = this.applyFreeTierCacheKey(body, provider, sessionId);
       const headers = this.buildHeaders(
-        baseConfig, provider, sessionId, parent ? child : sessionId, parentSession
+        baseConfig, provider, sessionId, shared ? own : sessionId, parentHeader
       );
 
       let response: Response;
@@ -776,8 +781,9 @@ export class OpencodeHeadersTransformer implements Transformer {
         // The bucket fails deterministically for this session, on this and
         // every later turn. Re-roll now; after exhaustion this also keeps the
         // next turn from starting on the poisoned session.
-        // A child can retry elsewhere without invalidating its parent's binding.
-        if (parent) {
+        // A child or fork can retry elsewhere without invalidating the
+        // binding it shares.
+        if (shared) {
           if (!isLastAttempt) sessionId = this.generateSessionId();
         } else {
           this.invalidateSession(conversationId);
@@ -1149,14 +1155,18 @@ export class OpencodeHeadersTransformer implements Transformer {
     };
   }
 
+  private static requestHeader(context: any, key: string): string | undefined {
+    const h = context?.req?.headers;
+    if (!h || typeof h !== "object") return undefined;
+    const value = Object.entries(h).find(([name]) => name.toLowerCase() === key)?.[1];
+    return typeof value === "string" && value ? value : undefined;
+  }
+
   private resolveParentSessionId(context: any): string | undefined {
     if (!context) return undefined;
-    const h = context?.req?.headers;
-    if (h && typeof h === "object") {
-      for (const key of ["x-opencode-parent-session-id", "x-parent-session-id"]) {
-        const value = Object.entries(h).find(([name]) => name.toLowerCase() === key)?.[1];
-        if (typeof value === "string" && value) return value;
-      }
+    for (const key of ["x-opencode-parent-session-id", "x-parent-session-id"]) {
+      const value = OpencodeHeadersTransformer.requestHeader(context, key);
+      if (value) return value;
     }
     const direct =
       (context as any)?.req?.parentSessionId ??
@@ -1165,6 +1175,29 @@ export class OpencodeHeadersTransformer implements Transformer {
       (context as any)?.parentSessionID;
     if (typeof direct === "string" && direct) return direct;
     return undefined;
+  }
+
+  /**
+   * OpenCode fork: `x-opencode-session` carries the fork source's affinity
+   * while `x-opencode-session-id` names the fork itself.
+   */
+  private resolveForkSource(context: any): string | undefined {
+    const own = OpencodeHeadersTransformer.requestHeader(context, "x-opencode-session-id");
+    const affinity = OpencodeHeadersTransformer.requestHeader(context, "x-opencode-session");
+    return own && affinity && affinity !== own ? affinity : undefined;
+  }
+
+  /**
+   * The Zen session a child or fork shares with its source: the source's own
+   * binding when it was routed through CCR, else the OpenCode session id
+   * itself. Ids OpenCode's `SessionID` schema rejects (no `ses` prefix) are
+   * not sessions, so the requester keeps its own affinity.
+   */
+  private sharedAffinitySession(source: string | undefined): string | undefined {
+    if (!source) return undefined;
+    const persisted = getPersistedSession("zen", source)?.sessionId;
+    if (persisted) return persisted;
+    return source.startsWith("ses") ? source : undefined;
   }
 
   /**
@@ -1881,7 +1914,7 @@ export class OpencodeHeadersTransformer implements Transformer {
   private resolveConversationId(request: any, context: any): string {
     const body = request?.body || request;
     const explicit =
-      context?.req?.headers?.["x-opencode-session-id"] ||
+      OpencodeHeadersTransformer.requestHeader(context, "x-opencode-session-id") ||
       context?.req?.sessionId ||
       context?.protocolContext?.sessionId ||
       context?.req?.protocolContext?.sessionId ||
